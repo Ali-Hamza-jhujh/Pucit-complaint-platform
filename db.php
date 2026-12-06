@@ -32,15 +32,17 @@ if ($conn && !$conn->connect_error) {
 
     $conn->set_charset('utf8mb4');
 
-    // Only run DDL bootstrap if tables are not yet initialized
-    $table_check = $conn->query("SHOW TABLES LIKE 'USERS'");
-    $schema_initialized = ($table_check && $table_check->num_rows > 0);
+    // Only run DDL bootstrap/migrations when schema is not yet at latest version
+    $col_check_u = $conn->query("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'USERS' AND COLUMN_NAME = 'reset_otp_expires_at'");
+    $col_check_c = $conn->query("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'complaints' AND COLUMN_NAME = 'reopen_count'");
+    $cn_check    = $conn->query("SHOW TABLES LIKE 'campus_notices'");
+    $schema_initialized = ($col_check_u && $col_check_u->num_rows > 0 && $col_check_c && $col_check_c->num_rows > 0 && $cn_check && $cn_check->num_rows > 0);
 
     if (!$schema_initialized) {
 
     // ================================================================
     // TABLE: USERS
-    // Stores student and admin accounts.
+    // Stores student, teacher, and admin accounts.
     // Note: Table name kept as 'USERS' (uppercase) to match existing
     //       production data. MySQL on Linux is case-sensitive.
     // ================================================================
@@ -52,7 +54,12 @@ if ($conn && !$conn->connect_error) {
         role       ENUM('student','teacher','admin') NOT NULL DEFAULT 'student',
         is_active  TINYINT(1)   NOT NULL DEFAULT 1,
         verification_code VARCHAR(10) NULL,
+        verification_expires_at DATETIME NULL DEFAULT NULL,
         is_verified TINYINT(1)  NOT NULL DEFAULT 1,
+        password_reset_requested TINYINT(1) NOT NULL DEFAULT 0,
+        reset_requested_at TIMESTAMP NULL DEFAULT NULL,
+        reset_otp VARCHAR(10) NULL DEFAULT NULL,
+        reset_otp_expires_at DATETIME NULL DEFAULT NULL,
         created_at TIMESTAMP    DEFAULT CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
@@ -68,9 +75,12 @@ if ($conn && !$conn->connect_error) {
     $add_col('USERS', 'role', "ENUM('student','teacher','admin') NOT NULL DEFAULT 'student'");
     $add_col('USERS', 'is_active', "TINYINT(1) NOT NULL DEFAULT 1");
     $add_col('USERS', 'verification_code', "VARCHAR(10) NULL");
+    $add_col('USERS', 'verification_expires_at', "DATETIME NULL DEFAULT NULL");
     $add_col('USERS', 'is_verified', "TINYINT(1) NOT NULL DEFAULT 1");
     $add_col('USERS', 'password_reset_requested', "TINYINT(1) NOT NULL DEFAULT 0");
     $add_col('USERS', 'reset_requested_at', "TIMESTAMP NULL DEFAULT NULL");
+    $add_col('USERS', 'reset_otp', "VARCHAR(10) NULL DEFAULT NULL");
+    $add_col('USERS', 'reset_otp_expires_at', "DATETIME NULL DEFAULT NULL");
     @$conn->query("UPDATE USERS SET role = 'student' WHERE role IS NULL");
     @$conn->query("ALTER TABLE USERS MODIFY COLUMN role ENUM('student','teacher','admin') NOT NULL DEFAULT 'student'");
     @$conn->query("ALTER TABLE USERS MODIFY COLUMN password VARCHAR(255) NOT NULL");
@@ -137,6 +147,11 @@ if ($conn && !$conn->connect_error) {
         is_anonymous TINYINT(1)   NOT NULL DEFAULT 0,
         image_path   VARCHAR(255) DEFAULT NULL,
         admin_notes  TEXT         DEFAULT NULL,
+        assigned_dept VARCHAR(100) DEFAULT NULL,
+        assigned_to  INT          DEFAULT NULL,
+        resolution_rating TINYINT DEFAULT NULL,
+        resolution_feedback VARCHAR(500) DEFAULT NULL,
+        reopen_count INT          NOT NULL DEFAULT 0,
         created_at   TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
         updated_at   TIMESTAMP    DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
@@ -147,6 +162,11 @@ if ($conn && !$conn->connect_error) {
     $add_col('complaints', 'admin_notes', "TEXT DEFAULT NULL");
     $add_col('complaints', 'category_id', "INT DEFAULT NULL");
     $add_col('complaints', 'updated_at', "TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP");
+    $add_col('complaints', 'assigned_dept', "VARCHAR(100) DEFAULT NULL");
+    $add_col('complaints', 'assigned_to', "INT DEFAULT NULL");
+    $add_col('complaints', 'resolution_rating', "TINYINT DEFAULT NULL");
+    $add_col('complaints', 'resolution_feedback', "VARCHAR(500) DEFAULT NULL");
+    $add_col('complaints', 'reopen_count', "INT NOT NULL DEFAULT 0");
 
     // Data migration: normalize legacy status value
     // Old value 'In Progress' → new canonical value 'In Review'
@@ -225,9 +245,72 @@ if ($conn && !$conn->connect_error) {
         INDEX idx_identifier_action (identifier, action)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
+    // ================================================================
+    // TABLE: complaint_votes
+    // Tracks student/faculty upvotes ("Affected Too") on campus tickets.
+    // ================================================================
+    $conn->query("CREATE TABLE IF NOT EXISTS complaint_votes (
+        id           INT AUTO_INCREMENT PRIMARY KEY,
+        complaint_id INT NOT NULL,
+        user_id      INT NOT NULL,
+        created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uniq_complaint_vote (complaint_id, user_id),
+        CONSTRAINT fk_votes_complaint FOREIGN KEY (complaint_id) REFERENCES complaints(id) ON DELETE CASCADE,
+        CONSTRAINT fk_votes_user FOREIGN KEY (user_id) REFERENCES USERS(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // ================================================================
+    // TABLE: complaint_comments
+    // Two-way follow-up conversation thread between complainant & admin.
+    // ================================================================
+    $conn->query("CREATE TABLE IF NOT EXISTS complaint_comments (
+        id           INT AUTO_INCREMENT PRIMARY KEY,
+        complaint_id INT NOT NULL,
+        user_id      INT NOT NULL,
+        message      TEXT NOT NULL,
+        is_admin     TINYINT(1) NOT NULL DEFAULT 0,
+        created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_comments_complaint (complaint_id),
+        CONSTRAINT fk_comments_complaint FOREIGN KEY (complaint_id) REFERENCES complaints(id) ON DELETE CASCADE,
+        CONSTRAINT fk_comments_user FOREIGN KEY (user_id) REFERENCES USERS(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // ================================================================
+    // TABLE: notifications
+    // In-app notification bell alerts for students, teachers, and admins.
+    // ================================================================
+    $conn->query("CREATE TABLE IF NOT EXISTS notifications (
+        id           INT AUTO_INCREMENT PRIMARY KEY,
+        user_id      INT NOT NULL,
+        complaint_id INT NULL DEFAULT NULL,
+        title        VARCHAR(160) NOT NULL,
+        message      VARCHAR(255) NOT NULL,
+        link         VARCHAR(255) NOT NULL DEFAULT 'home.php',
+        is_read      TINYINT(1) NOT NULL DEFAULT 0,
+        created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_notif_user_read (user_id, is_read),
+        CONSTRAINT fk_notif_user FOREIGN KEY (user_id) REFERENCES USERS(id) ON DELETE CASCADE,
+        CONSTRAINT fk_notif_complaint FOREIGN KEY (complaint_id) REFERENCES complaints(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // ================================================================
+    // TABLE: campus_notices
+    // Admin-pinned campus announcements displayed on home dashboard.
+    // ================================================================
+    $conn->query("CREATE TABLE IF NOT EXISTS campus_notices (
+        id         INT AUTO_INCREMENT PRIMARY KEY,
+        title      VARCHAR(150) NOT NULL,
+        message    VARCHAR(500) NOT NULL,
+        notice_type ENUM('info','warning','success') NOT NULL DEFAULT 'info',
+        is_active  TINYINT(1) NOT NULL DEFAULT 1,
+        created_by INT NULL DEFAULT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
     } // end initial schema creation
 
 } // end schema bootstrap
 
-// ---- 5. Auth Helpers ------------------------------------------------
+// ---- 5. Auth & Shared Helpers ---------------------------------------
 require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/helpers.php';

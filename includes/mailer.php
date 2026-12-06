@@ -26,7 +26,7 @@ function send_system_email(string $to, string $subject, string $body, string $re
     $from_name= defined('SMTP_FROM_NAME') ? SMTP_FROM_NAME : APP_NAME;
 
     try {
-        $timeout = 10;
+        $timeout = 5;
         $prefix  = ($port === 465) ? 'ssl://' : '';
         $socket  = @fsockopen($prefix . $host, $port, $errno, $errstr, $timeout);
         
@@ -34,6 +34,7 @@ function send_system_email(string $to, string $subject, string $body, string $re
             log_email_locally($to, $subject, $body, $reply_to, "Socket connect failed: $errstr ($errno)");
             return false;
         }
+        stream_set_timeout($socket, 5);
 
         $read = function() use ($socket) {
             $data = '';
@@ -48,13 +49,16 @@ function send_system_email(string $to, string $subject, string $body, string $re
             fputs($socket, $cmd . "\r\n");
         };
 
+        $ehlo_host = gethostname() ?: 'localhost';
+
         $res = $read();
         if (substr($res, 0, 3) !== '220') {
             fclose($socket);
+            log_email_locally($to, $subject, $body, $reply_to, "SMTP Greeting Failed: " . trim($res));
             return false;
         }
 
-        $write("EHLO " . gethostname());
+        $write("EHLO " . $ehlo_host);
         $read();
 
         // STARTTLS on port 587
@@ -63,13 +67,15 @@ function send_system_email(string $to, string $subject, string $body, string $re
             $tls_res = $read();
             if (substr($tls_res, 0, 3) !== '220') {
                 fclose($socket);
+                log_email_locally($to, $subject, $body, $reply_to, "STARTTLS Failed: " . trim($tls_res));
                 return false;
             }
             if (!stream_socket_enable_crypto($socket, true, STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT)) {
                 fclose($socket);
+                log_email_locally($to, $subject, $body, $reply_to, "TLS Crypto Handshake Failed");
                 return false;
             }
-            $write("EHLO " . gethostname());
+            $write("EHLO " . $ehlo_host);
             $read();
         }
 
@@ -88,13 +94,30 @@ function send_system_email(string $to, string $subject, string $body, string $re
 
         // Envelope
         $write("MAIL FROM: <{$user}>");
-        $read();
-        $write("RCPT TO: <{$to}>");
-        $read();
-        $write("DATA");
-        $read();
+        $mail_res = $read();
+        if (substr($mail_res, 0, 3) !== '250') {
+            fclose($socket);
+            log_email_locally($to, $subject, $body, $reply_to, "SMTP MAIL FROM Failed: " . trim($mail_res));
+            return false;
+        }
 
-        // Headers + Body
+        $write("RCPT TO: <{$to}>");
+        $rcpt_res = $read();
+        if (substr($rcpt_res, 0, 3) !== '250' && substr($rcpt_res, 0, 3) !== '251') {
+            fclose($socket);
+            log_email_locally($to, $subject, $body, $reply_to, "SMTP RCPT TO Failed: " . trim($rcpt_res));
+            return false;
+        }
+
+        $write("DATA");
+        $data_res = $read();
+        if (substr($data_res, 0, 3) !== '354') {
+            fclose($socket);
+            log_email_locally($to, $subject, $body, $reply_to, "SMTP DATA Failed: " . trim($data_res));
+            return false;
+        }
+
+        // Headers + Body (normalize CRLF and dot-stuff per RFC 5321)
         $headers = "From: =?UTF-8?B?" . base64_encode($from_name) . "?= <{$user}>\r\n"
                  . "To: <{$to}>\r\n"
                  . "Subject: =?UTF-8?B?" . base64_encode($subject) . "?=\r\n"
@@ -107,12 +130,21 @@ function send_system_email(string $to, string $subject, string $body, string $re
         }
         $headers .= "X-Mailer: PUCIT-Portal-Mailer\r\n\r\n";
 
-        $write($headers . $body . "\r\n.");
-        $read();
+        $safe_body = str_replace(["\r\n", "\r"], "\n", $body);
+        $safe_body = preg_replace('/^\./m', '..', $safe_body);
+        $safe_body = str_replace("\n", "\r\n", $safe_body);
+
+        $write($headers . $safe_body . "\r\n.");
+        $send_res = $read();
 
         $write("QUIT");
         $read();
         fclose($socket);
+
+        if (substr($send_res, 0, 3) !== '250') {
+            log_email_locally($to, $subject, $body, $reply_to, "SMTP Send Failed: " . trim($send_res));
+            return false;
+        }
 
         log_email_locally($to, $subject, $body, $reply_to, "DISPATCHED VIA GMAIL SMTP (250 OK)");
 

@@ -57,6 +57,33 @@ if (!function_exists('require_login')) {
             header('Location: ' . BASE_PATH . '/login.php');
             exit();
         }
+        global $conn;
+        if ($conn && !$conn->connect_error) {
+            $uid = (int)($_SESSION['user_id'] ?? 0);
+            $stmt = $conn->prepare("SELECT name, role, is_active, is_verified FROM USERS WHERE id = ? LIMIT 1");
+            if ($stmt) {
+                $stmt->bind_param('i', $uid);
+                $stmt->execute();
+                $res = $stmt->get_result();
+                $row = $res ? $res->fetch_assoc() : null;
+                $stmt->close();
+
+                if (!$row || (int)$row['is_active'] === 0) {
+                    $_SESSION = [];
+                    if (session_status() === PHP_SESSION_ACTIVE) {
+                        session_destroy();
+                    }
+                    header('Location: ' . BASE_PATH . '/login.php?suspended=1');
+                    exit();
+                }
+                if ((int)($row['is_verified'] ?? 1) === 0) {
+                    header('Location: ' . BASE_PATH . '/verify.php');
+                    exit();
+                }
+                $_SESSION['user_role'] = $row['role'] ?? 'student';
+                $_SESSION['user_name'] = $row['name'] ?? ($_SESSION['user_name'] ?? 'User');
+            }
+        }
     }
 }
 
@@ -64,16 +91,13 @@ if (!function_exists('require_login')) {
 // require_admin()
 // Redirect appropriately if the visitor is not an authenticated admin.
 //   • Not logged in  → login page
-//   • Logged in but not admin (student) → student dashboard
+//   • Logged in but not admin (student/teacher) → student dashboard
 // ------------------------------------------------------------------
 if (!function_exists('require_admin')) {
     function require_admin(): void {
-        if (!is_logged_in()) {
-            header('Location: ' . BASE_PATH . '/login.php');
-            exit();
-        }
+        require_login();
         if (!is_admin()) {
-            // A student trying to access the admin area
+            // A non-admin trying to access the admin area
             header('Location: ' . BASE_PATH . '/home.php');
             exit();
         }

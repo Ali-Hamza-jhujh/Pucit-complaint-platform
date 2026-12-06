@@ -4,7 +4,7 @@
  * Official PUCIT Email Verification Portal
  *
  * Verifies 6-digit OTP code sent to official emails to confirm identity
- * and activate Teacher / Faculty accounts.
+ * and activate Student and Teacher / Faculty accounts.
  */
 require_once "db.php";
 
@@ -12,14 +12,41 @@ $ip = $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
 $error = "";
 $success = "";
 
-$verify_email = $_SESSION['verify_email'] ?? trim($_GET['email'] ?? '');
-$verify_role  = $_SESSION['verify_role']  ?? 'teacher';
-$dev_otp      = $_SESSION['dev_otp']      ?? '';
+$verify_email   = $_SESSION['verify_email'] ?? trim($_GET['email'] ?? '');
+$verify_role    = $_SESSION['verify_role']  ?? 'student';
+$dev_otp        = $_SESSION['dev_otp']      ?? '';
+$otp_email_sent = $_SESSION['otp_email_sent'] ?? null;
 
 // If no verification in progress, redirect to login
 if (empty($verify_email)) {
     header("Location: login.php");
     exit();
+}
+
+// Keep email in session if provided via query string
+if (empty($_SESSION['verify_email']) && !empty($verify_email)) {
+    $_SESSION['verify_email'] = $verify_email;
+}
+
+// Check if account exists and whether already verified
+if ($conn && !$conn->connect_error) {
+    $chk_u = $conn->prepare("SELECT role, is_verified FROM USERS WHERE email = ? LIMIT 1");
+    if ($chk_u) {
+        $chk_u->bind_param("s", $verify_email);
+        $chk_u->execute();
+        $chk_res = $chk_u->get_result();
+        if ($row_u = $chk_res->fetch_assoc()) {
+            $verify_role = $row_u['role'] ?? $verify_role;
+            $_SESSION['verify_role'] = $verify_role;
+            if ((int)$row_u['is_verified'] === 1) {
+                unset($_SESSION['verify_email'], $_SESSION['verify_role'], $_SESSION['dev_otp'], $_SESSION['otp_email_sent']);
+                $chk_u->close();
+                header("Location: login.php?verified=1");
+                exit();
+            }
+        }
+        $chk_u->close();
+    }
 }
 
 // Handle OTP submission
@@ -33,22 +60,34 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["verify_otp"])) {
         $error = "Security token expired. Please refresh and try again.";
     } elseif (empty($code) || strlen($code) !== 6 || !ctype_digit($code)) {
         $error = "Please enter a valid 6-digit verification code.";
-    } elseif ($conn && !$conn->connect_error) {
-        $stmt = $conn->prepare("SELECT id, name, role, verification_code FROM USERS WHERE email = ? LIMIT 1");
+    } elseif (!$conn || $conn->connect_error) {
+        $error = "Database connection error. Please ensure MySQL is active.";
+    } else {
+        $stmt = $conn->prepare("SELECT id, name, role, is_verified, verification_code, verification_expires_at FROM USERS WHERE email = ? LIMIT 1");
         if ($stmt) {
             $stmt->bind_param("s", $verify_email);
             $stmt->execute();
             $res = $stmt->get_result();
             if ($user = $res->fetch_assoc()) {
-                if ($user['verification_code'] === $code) {
+                if ((int)$user['is_verified'] === 1) {
+                    unset($_SESSION['verify_email'], $_SESSION['verify_role'], $_SESSION['dev_otp'], $_SESSION['otp_email_sent']);
+                    $stmt->close();
+                    header("Location: login.php?verified=1");
+                    exit();
+                } elseif (empty($user['verification_code'])) {
+                    $error = "No active verification code found. Please click 'Resend code' below.";
+                } elseif (!empty($user['verification_expires_at']) && strtotime($user['verification_expires_at']) < time()) {
+                    $error = "Your verification code has expired. Please click 'Resend code' below to get a new 6-digit OTP.";
+                } elseif (hash_equals((string)$user['verification_code'], $code)) {
                     // Activate account
-                    $upd = $conn->prepare("UPDATE USERS SET is_verified = 1, verification_code = NULL WHERE id = ?");
+                    $upd = $conn->prepare("UPDATE USERS SET is_verified = 1, verification_code = NULL, verification_expires_at = NULL WHERE id = ?");
                     if ($upd) {
                         $upd->bind_param("i", $user['id']);
                         $upd->execute();
                         $upd->close();
                     }
-                    unset($_SESSION['verify_email'], $_SESSION['verify_role'], $_SESSION['dev_otp']);
+                    unset($_SESSION['verify_email'], $_SESSION['verify_role'], $_SESSION['dev_otp'], $_SESSION['otp_email_sent']);
+                    $stmt->close();
                     header("Location: login.php?verified=1");
                     exit();
                 } else {
@@ -56,7 +95,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["verify_otp"])) {
                     $error = "Invalid verification code. Please check your inbox and try again.";
                 }
             } else {
-                $error = "User account not found.";
+                $error = "User account not found. Please register again.";
             }
             $stmt->close();
         }
@@ -70,21 +109,37 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["resend_otp"])) {
         $error = "Security validation failed. Please refresh.";
     } elseif (!check_rate_limit($ip, 'resend_attempt', 3, 600)) {
         $error = "Please wait a few minutes before requesting another code.";
-    } elseif ($conn && !$conn->connect_error) {
-        $new_otp = (string)random_int(100000, 999999);
-        $stmt = $conn->prepare("UPDATE USERS SET verification_code = ? WHERE email = ? AND is_verified = 0");
+    } elseif (!$conn || $conn->connect_error) {
+        $error = "Database connection error. Please ensure MySQL is active.";
+    } else {
+        $new_otp    = (string)random_int(100000, 999999);
+        $expires_at = date('Y-m-d H:i:s', time() + 900);
+        $stmt = $conn->prepare("UPDATE USERS SET verification_code = ?, verification_expires_at = ? WHERE email = ? AND is_verified = 0");
         if ($stmt) {
-            $stmt->bind_param("ss", $new_otp, $verify_email);
+            $stmt->bind_param("sss", $new_otp, $expires_at, $verify_email);
             $stmt->execute();
+            $affected = $stmt->affected_rows;
             $stmt->close();
 
-            $subject = "PUCIT Portal - Your New Verification Code";
-            $message = "Your new 6-digit verification code is: {$new_otp}\n\nRegards,\nPUCIT Administration";
-            send_system_email($verify_email, $subject, $message);
+            if ($affected > 0) {
+                increment_rate_limit($ip, 'resend_attempt');
+                $role_label = ($verify_role === 'teacher') ? 'Teacher / Faculty' : 'Student';
+                $subject = "PUCIT Portal - Your New Verification Code (OTP)";
+                $message = "Your new 6-digit verification code for your {$role_label} account is: {$new_otp}\n\n"
+                         . "This code will expire in 15 minutes.\n\n"
+                         . "Regards,\nPUCIT Administration";
+                $otp_email_sent = send_system_email($verify_email, $subject, $message);
 
-            $_SESSION['dev_otp'] = $new_otp;
-            $dev_otp = $new_otp;
-            $success = "A fresh 6-digit verification code has been dispatched to your email.";
+                $_SESSION['dev_otp']        = $new_otp;
+                $_SESSION['otp_email_sent'] = $otp_email_sent;
+                $dev_otp = $new_otp;
+
+                $success = $otp_email_sent
+                    ? "A fresh 6-digit verification code has been dispatched to your email."
+                    : "A fresh 6-digit verification code has been generated (SMTP offline — logged locally).";
+            } else {
+                $error = "Unable to resend code. This account may already be verified or does not exist.";
+            }
         }
     }
 }
@@ -111,11 +166,15 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["resend_otp"])) {
             </div>
             <h1 class="brand-title">PUCIT Portal</h1>
             <p class="brand-subtitle">Punjab University College of Information Technology</p>
-            
+
             <h2 class="auth-card-title">Verify Official Email</h2>
             <p class="auth-card-desc">
-                We sent a 6-digit verification code to<br>
-                <strong style="color: var(--navy);"><?= htmlspecialchars($verify_email) ?></strong>
+                We generated a 6-digit verification code for your
+                <span class="badge <?= $verify_role === 'teacher' ? 'badge-role-teacher' : 'badge-role-student' ?>" style="vertical-align: middle;">
+                    <?= $verify_role === 'teacher' ? 'Teacher / Faculty' : 'Student' ?>
+                </span>
+                account:<br>
+                <strong style="color: var(--primary);"><?= htmlspecialchars($verify_email) ?></strong>
             </p>
         </div>
 
@@ -138,15 +197,23 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["resend_otp"])) {
         <?php endif; ?>
 
         <?php if (APP_ENV === 'development' && !empty($dev_otp)): ?>
-            <div class="alert alert-info" style="background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd; font-size:13px; margin-bottom:18px;">
-                💡 <strong>Dev Environment Notice:</strong> Since local email sending is in test mode, your 6-digit code is: <strong><?= htmlspecialchars($dev_otp) ?></strong>
+            <div class="alert alert-info" style="font-size:13px; margin-bottom:18px; display:block;">
+                💡 <strong>Development Mode OTP:</strong>
+                <?php if ($otp_email_sent === false): ?>
+                    Email delivery could not reach the remote inbox (offline or test address), so it was logged to <code>logs/emails.log</code>.
+                <?php else: ?>
+                    Your 6-digit verification code has been emailed and mirrored here for local testing:
+                <?php endif; ?>
+                <div style="margin-top:6px; font-size:18px; font-weight:800; letter-spacing:4px; color:var(--primary);">
+                    <?= htmlspecialchars($dev_otp) ?>
+                </div>
             </div>
         <?php endif; ?>
 
         <!-- OTP Verification Form -->
         <form method="POST" action="verify.php" autocomplete="off">
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'] ?? '') ?>">
-            
+
             <div class="form-group">
                 <label class="form-label" for="otp_code">6-Digit Verification Code</label>
                 <div class="input-container">
@@ -155,37 +222,46 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["resend_otp"])) {
                             <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
                         </svg>
                     </span>
-                    <input 
-                        type="text" 
-                        name="otp_code" 
+                    <input
+                        type="text"
+                        name="otp_code"
                         id="otp_code"
-                        class="form-control" 
-                        placeholder="e.g. 583921" 
+                        class="form-control"
+                        placeholder="e.g. 583921"
                         maxlength="6"
+                        inputmode="numeric"
+                        autocomplete="one-time-code"
                         pattern="\d{6}"
                         style="letter-spacing: 4px; font-weight: 700; font-size: 18px; text-align: center;"
-                        required 
+                        required
                         autofocus
                     >
                 </div>
             </div>
 
-            <button type="submit" name="verify_otp" class="btn btn-primary" style="margin-top: 10px;">
-                Verify & Activate Account &rarr;
+            <button type="submit" name="verify_otp" class="btn btn-primary btn-block" style="margin-top: 10px;">
+                <span>Verify &amp; Activate Account</span>
+                <svg width="18" height="18" style="width: 18px; height: 18px;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M14 5l7 7m0 0l-7 7m7-7H3" />
+                </svg>
             </button>
         </form>
 
         <!-- Resend Code -->
-        <form method="POST" action="verify.php" style="margin-top: 14px; text-align: center;">
+        <form method="POST" action="verify.php" style="margin-top: 16px; text-align: center;">
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'] ?? '') ?>">
-            <button type="submit" name="resend_otp" style="background: none; border: none; color: var(--gold); font-weight: 600; cursor: pointer; text-decoration: underline; font-size: 13px;">
+            <button type="submit" name="resend_otp" style="background: none; border: none; color: var(--secondary); font-weight: 600; cursor: pointer; text-decoration: underline; font-size: 13px;">
                 Didn't receive the email? Resend code
             </button>
         </form>
 
         <div class="auth-footer" style="margin-top: 20px;">
-            <p>Back to <a href="login.php">Sign In</a></p>
+            <p>Wrong email? <a href="index.php">Register again</a> &middot; <a href="login.php">Sign In</a></p>
         </div>
+    </div>
+
+    <div class="site-copy">
+        &copy; <?= date("Y") ?> PUCIT - Punjab University College of Information Technology
     </div>
 </div>
 

@@ -8,10 +8,7 @@
  */
 require_once __DIR__ . '/../db.php';
 
-if (!is_logged_in() || ($_SESSION['user_role'] ?? '') !== 'admin') {
-    header('Location: ../login.php');
-    exit();
-}
+require_admin();
 
 $admin_id   = $_SESSION['user_id'];
 $admin_name = $_SESSION['user_name'] ?? 'Admin';
@@ -102,8 +99,10 @@ if ($conn && !$conn->connect_error) {
                     <a href="index.php">Complaints</a>
                     <a href="categories.php">Categories</a>
                     <a href="users.php">Users</a>
+                    <a href="notices.php">Notices</a>
                     <a href="logs.php" class="active">Audit Logs</a>
                 </div>
+                <?= render_notification_bell($admin_id, '../') ?>
                 <a href="../home.php" class="btn btn-nav" title="Switch to Student / Faculty Portal">
                     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
@@ -134,7 +133,7 @@ if ($conn && !$conn->connect_error) {
         </div>
 
         <!-- Filter Bar -->
-        <form method="GET" action="logs.php" class="filters-bar">
+        <form method="GET" action="logs.php" class="filters-bar no-print">
             <strong style="font-size: 14px; color: var(--text-secondary);">Filter:</strong>
             <select name="admin_id">
                 <option value="0">All Administrators</option>
@@ -147,6 +146,10 @@ if ($conn && !$conn->connect_error) {
             <input type="number" name="complaint_id" placeholder="Complaint #ID..." value="<?= $filter_complaint > 0 ? $filter_complaint : '' ?>">
             <button type="submit" class="btn btn-primary btn-sm">Filter</button>
             <a href="logs.php" class="btn btn-outline btn-sm">Clear</a>
+            <div style="margin-left:auto; display:flex; gap:8px;">
+                <a href="export.php?type=logs&amp;admin_id=<?= $filter_admin ?>&amp;complaint_id=<?= $filter_complaint ?>" class="btn btn-outline btn-sm">⬇ Export CSV</a>
+                <button type="button" class="btn btn-outline btn-sm" onclick="window.print()">🖨 Print Report</button>
+            </div>
         </form>
 
         <!-- Audit Log Table -->

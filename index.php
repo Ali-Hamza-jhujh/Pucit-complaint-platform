@@ -44,13 +44,14 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
         $error = "Database connection error. Please ensure MySQL is active (sudo service mysql start).";
     } else {
         // Check if email already exists
-        $check_stmt = $conn->prepare("SELECT id FROM USERS WHERE email = ? LIMIT 1");
+        $check_stmt = $conn->prepare("SELECT id, is_verified FROM USERS WHERE email = ? LIMIT 1");
         if ($check_stmt) {
             $check_stmt->bind_param("s", $email);
             $check_stmt->execute();
-            $check_stmt->store_result();
+            $check_res = $check_stmt->get_result();
+            $existing_user = $check_res ? $check_res->fetch_assoc() : null;
 
-            if ($check_stmt->num_rows > 0) {
+            if ($existing_user && (int)($existing_user['is_verified'] ?? 1) === 1) {
                 $error = "An account with this email already exists. <a href='login.php'>Login here</a>.";
             } else {
                 // Auto-detect role: students contain roll numbers/digits, teachers use name conventions
@@ -58,58 +59,59 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                 $has_digits = (bool)preg_match('/\d/', $email_local);
                 $is_student_program = (bool)preg_match('/^(bcs|bit|bse|bsef|bcsf|bitf|msc|msit|msse|mscs|phd)/i', $email_local);
                 $detected_role = ($has_digits || $is_student_program) ? 'student' : 'teacher';
+                $role_label = ($detected_role === 'teacher') ? 'Teacher / Faculty' : 'Student';
 
                 // Hash password securely
                 $hashed_pass = password_hash($pass, PASSWORD_DEFAULT);
 
-                // Teacher accounts require email OTP verification to guarantee ownership
-                if ($detected_role === 'teacher') {
-                    $otp = (string)random_int(100000, 999999);
-                    $is_verified = 0;
-                    $insert_stmt = $conn->prepare("INSERT INTO USERS (name, email, password, role, is_verified, verification_code) VALUES (?, ?, ?, ?, ?, ?)");
-                    if ($insert_stmt) {
-                        $insert_stmt->bind_param("ssssis", $name, $email, $hashed_pass, $detected_role, $is_verified, $otp);
-                        if ($insert_stmt->execute()) {
-                            increment_rate_limit($ip, 'register_attempt');
+                // Generate 6-digit OTP (15-minute expiry) for all new registrations (Student & Teacher)
+                $otp = (string)random_int(100000, 999999);
+                $is_verified = 0;
+                $expires_at = date('Y-m-d H:i:s', time() + 900);
 
-                            // Dispatch verification email
-                            $subject = "PUCIT Portal - Verify Your Teacher / Faculty Account";
-                            $message = "Dear {$name},\n\n"
-                                     . "Your 6-digit verification code for the PUCIT Complaint Portal is:\n\n"
-                                     . "    {$otp}\n\n"
-                                     . "Please enter this verification code on the portal to activate your Teacher account.\n\n"
-                                     . "Regards,\nPUCIT Administration";
-                            send_system_email($email, $subject, $message);
-
-                            $_SESSION['verify_email'] = $email;
-                            $_SESSION['verify_role']  = 'teacher';
-                            $_SESSION['dev_otp']      = $otp;
-
-                            header("Location: verify.php");
-                            exit();
-                        } else {
-                            $error = "Failed to create account: " . htmlspecialchars($conn->error);
-                        }
-                        $insert_stmt->close();
-                    } else {
-                        $error = "Database statement error: " . htmlspecialchars($conn->error);
+                if ($existing_user) {
+                    // Unverified account re-registration: refresh credentials & resend OTP
+                    $save_stmt = $conn->prepare("UPDATE USERS SET name = ?, password = ?, role = ?, verification_code = ?, verification_expires_at = ? WHERE id = ?");
+                    if ($save_stmt) {
+                        $save_stmt->bind_param("sssssi", $name, $hashed_pass, $detected_role, $otp, $expires_at, $existing_user['id']);
                     }
                 } else {
-                    // Student account
-                    $insert_stmt = $conn->prepare("INSERT INTO USERS (name, email, password, role, is_verified) VALUES (?, ?, ?, 'student', 1)");
-                    if ($insert_stmt) {
-                        $insert_stmt->bind_param("sss", $name, $email, $hashed_pass);
-                        if ($insert_stmt->execute()) {
-                            increment_rate_limit($ip, 'register_attempt');
-                            header("Location: login.php?registered=1");
-                            exit();
-                        } else {
-                            $error = "Failed to create account: " . htmlspecialchars($conn->error);
-                        }
-                        $insert_stmt->close();
-                    } else {
-                        $error = "Database statement error: " . htmlspecialchars($conn->error);
+                    $save_stmt = $conn->prepare("INSERT INTO USERS (name, email, password, role, is_verified, verification_code, verification_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
+                    if ($save_stmt) {
+                        $save_stmt->bind_param("ssssiss", $name, $email, $hashed_pass, $detected_role, $is_verified, $otp, $expires_at);
                     }
+                }
+
+                if (isset($save_stmt) && $save_stmt) {
+                    if ($save_stmt->execute()) {
+                        increment_rate_limit($ip, 'register_attempt');
+
+                        // Dispatch OTP verification email
+                        $subject = "PUCIT Portal - Verify Your {$role_label} Account (OTP)";
+                        $message = "Dear {$name},\n\n"
+                                 . "Welcome to the PUCIT Complaint Portal.\n"
+                                 . "Your 6-digit verification code to activate your {$role_label} account is:\n\n"
+                                 . "    {$otp}\n\n"
+                                 . "This code will expire in 15 minutes.\n"
+                                 . "Please enter this verification code on the verification page to complete your signup.\n\n"
+                                 . "Regards,\nPUCIT Administration";
+                        $email_sent = send_system_email($email, $subject, $message);
+
+                        $_SESSION['verify_email']   = $email;
+                        $_SESSION['verify_role']    = $detected_role;
+                        $_SESSION['dev_otp']        = $otp;
+                        $_SESSION['otp_email_sent'] = $email_sent;
+
+                        $save_stmt->close();
+                        $check_stmt->close();
+                        header("Location: verify.php");
+                        exit();
+                    } else {
+                        $error = "Failed to create account: " . htmlspecialchars($conn->error);
+                    }
+                    $save_stmt->close();
+                } else {
+                    $error = "Database statement error: " . htmlspecialchars($conn->error);
                 }
             }
             $check_stmt->close();
@@ -158,7 +160,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
         <?php endif; ?>
 
         <!-- Signup Form -->
-        <form method="POST" action="index.php" autocomplete="on">
+        <form method="POST" action="" autocomplete="on">
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'] ?? '') ?>">
             <!-- Full Name -->
             <div class="form-group">
@@ -256,7 +258,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
             <!-- Submit Button -->
             <button type="submit" class="btn btn-primary btn-block">
-                <span>Create Student Account</span>
+                <span>Create Account & Verify Email</span>
                 <svg width="18" height="18" style="width: 18px; height: 18px;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M14 5l7 7m0 0l-7 7m7-7H3" />
                 </svg>

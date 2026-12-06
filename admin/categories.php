@@ -7,11 +7,9 @@
  */
 require_once __DIR__ . '/../db.php';
 
-if (!is_logged_in() || ($_SESSION['user_role'] ?? '') !== 'admin') {
-    header('Location: ../login.php');
-    exit();
-}
+require_admin();
 
+$admin_id   = (int)($_SESSION['user_id'] ?? 0);
 $admin_name = $_SESSION['user_name'] ?? 'Admin';
 $msg   = '';
 $error = '';
@@ -63,6 +61,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $conn && !$conn->connect_error) {
             $stmt = $conn->prepare("UPDATE categories SET name = ?, description = ?, sort_order = ? WHERE id = ?");
             $stmt->bind_param('ssii', $name, $desc, $order, $id);
             if ($stmt->execute()) {
+                $sync = $conn->prepare("UPDATE complaints SET category = ? WHERE category_id = ?");
+                if ($sync) {
+                    $sync->bind_param('si', $name, $id);
+                    $sync->execute();
+                    $sync->close();
+                }
                 $_SESSION['flash_cat_msg'] = "Category #{$id} updated successfully.";
             } else {
                 $_SESSION['flash_cat_error'] = 'Update failed: ' . htmlspecialchars($conn->error);
@@ -180,8 +184,10 @@ if ($conn && !$conn->connect_error) {
                     <a href="index.php">Complaints</a>
                     <a href="categories.php" class="active">Categories</a>
                     <a href="users.php">Users</a>
+                    <a href="notices.php">Notices</a>
                     <a href="logs.php">Audit Logs</a>
                 </div>
+                <?= render_notification_bell($admin_id, '../') ?>
                 <a href="../home.php" class="btn btn-nav" title="Switch to Student / Faculty Portal">
                     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
@@ -281,7 +287,11 @@ if ($conn && !$conn->connect_error) {
                                         <td><small style="color:var(--text-muted);"><?= date('M d, Y', strtotime($cat['created_at'])) ?></small></td>
                                         <td>
                                             <div class="cat-actions">
-                                                <button type="button" class="btn btn-outline btn-sm" onclick="openEdit(<?= $cat['id'] ?>, '<?= htmlspecialchars(addslashes($cat['name']), ENT_QUOTES) ?>', '<?= htmlspecialchars(addslashes($cat['description'] ?? ''), ENT_QUOTES) ?>', <?= $cat['sort_order'] ?>)">Edit</button>
+                                                <?php
+                                                    $js_cname = htmlspecialchars(json_encode($cat['name']), ENT_QUOTES);
+                                                    $js_cdesc = htmlspecialchars(json_encode($cat['description'] ?? ''), ENT_QUOTES);
+                                                ?>
+                                                <button type="button" class="btn btn-outline btn-sm" onclick="openEdit(<?= $cat['id'] ?>, <?= $js_cname ?>, <?= $js_cdesc ?>, <?= $cat['sort_order'] ?>)">Edit</button>
                                                 <form method="POST" action="categories.php" style="margin:0;">
                                                     <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'] ?? '') ?>">
                                                     <input type="hidden" name="cat_id" value="<?= $cat['id'] ?>">

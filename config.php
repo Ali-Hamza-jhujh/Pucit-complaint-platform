@@ -44,7 +44,7 @@ define('DB_NAME', getenv('DB_NAME') ?: 'devdb');
 define('APP_NAME',      'PUCIT Complaint Portal');
 define('APP_ORG',       'Punjab University College of Information Technology');
 define('APP_VERSION',   '1.0.0');
-define('SUPPORT_EMAIL', 'oalihamza8@gmail.com');
+define('SUPPORT_EMAIL', getenv('SUPPORT_EMAIL') ?: 'oalihamza8@gmail.com');
 
 // -------------------------------------------------
 // SMTP & Email Delivery Settings
@@ -84,8 +84,23 @@ define('SESSION_LIFETIME',  7200);   // 2 hours; 0 = until browser closes
 // -------------------------------------------------
 // Environment & Error Handling
 // -------------------------------------------------
-define('APP_ENV',       'development');   // Switch to 'production' before going live
+define('APP_ENV',       getenv('APP_ENV') ?: 'development');   // Switch to 'production' before going live
 define('SHOW_ERRORS',   APP_ENV === 'development');
+
+if (!function_exists('app_url')) {
+    /**
+     * Builds an absolute URL for the application using the active request host.
+     */
+    function app_url(string $path = ''): string {
+        $is_https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+                 || (($_SERVER['SERVER_PORT'] ?? '') == 443);
+        $scheme = $is_https ? 'https' : 'http';
+        $host   = $_SERVER['HTTP_HOST'] ?? 'localhost';
+        $base   = rtrim(BASE_PATH, '/');
+        $path   = ltrim($path, '/');
+        return $scheme . '://' . $host . $base . ($path !== '' ? '/' . $path : '');
+    }
+}
 
 // Disable PCRE JIT to avoid memory allocation warnings in hardened Linux environments
 @ini_set('pcre.jit', '0');

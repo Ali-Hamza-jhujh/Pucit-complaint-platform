@@ -24,6 +24,14 @@ if (isset($_GET["verified"])) {
     $success = "Your official email has been verified successfully. Please sign in below.";
 }
 
+if (isset($_GET["suspended"])) {
+    $error = "Your account has been suspended by administration. Please contact PUCIT support.";
+}
+
+if (isset($_GET["password_reset"])) {
+    $success = "Your password has been reset successfully. Sign in with your new password.";
+}
+
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
     $ip = $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
 
@@ -38,6 +46,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
             $error = "Too many password reset requests. Please wait before trying again.";
         } elseif (empty($reset_email) || !filter_var($reset_email, FILTER_VALIDATE_EMAIL)) {
             $error = "Please enter a valid university email address.";
+        } elseif (!$conn || $conn->connect_error) {
+            $error = "Database connection error. Please ensure MySQL is active.";
         } else {
             increment_rate_limit($ip, 'reset_attempt');
 
@@ -49,7 +59,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                 $flag_stmt->close();
             }
 
-            // Dispatch notification to support email
+            // Dispatch notification to support email & in-app admin bell
+            notify_all_admins(null, "Password Reset Requested", "User {$reset_email} requested manual password recovery.", "admin/users.php?role=reset_requested");
+
             $to = SUPPORT_EMAIL;
             $subject = "PUCIT Portal - Password Reset Request";
             $body = "A password reset request was lodged on the PUCIT Complaint Portal.\n\n"
@@ -57,16 +69,19 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                   . "Client IP: {$ip}\n"
                   . "Timestamp: " . date("Y-m-d H:i:s") . "\n\n"
                   . "Please verify user credentials and assist with account recovery.\n"
-                  . "Admin Panel URL: http://dev.local/admin/users.php";
+                  . "Admin Panel URL: " . app_url('admin/users.php');
             send_system_email($to, $subject, $body, $reset_email);
 
             $success = "Password reset request submitted. University IT Support at " . htmlspecialchars(SUPPORT_EMAIL) . " has been notified.";
         }
     } else {
+        $csrf = $_POST["csrf_token"] ?? "";
         $email = trim($_POST["email"] ?? "");
         $password = $_POST["password"] ?? "";
 
-        if (!check_rate_limit($ip, 'login_attempt', 5, 300)) {
+        if (!verify_csrf($csrf)) {
+            $error = "Security token expired or invalid. Please refresh and try again.";
+        } elseif (!check_rate_limit($ip, 'login_attempt', 5, 300)) {
             $error = "Too many failed login attempts. Please wait 5 minutes before trying again.";
         } elseif (empty($email) || empty($password)) {
             $error = "Please enter both email and password.";
@@ -76,7 +91,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
             $error = "Database connection error. Please ensure MySQL is active (sudo service mysql start).";
         } else {
         // Prepare secure statement to look up user
-        $stmt = $conn->prepare("SELECT id, name, email, password, role, is_active, is_verified, verification_code FROM USERS WHERE email = ? LIMIT 1");
+        $stmt = $conn->prepare("SELECT id, name, email, password, role, is_active, is_verified, verification_code, verification_expires_at FROM USERS WHERE email = ? LIMIT 1");
         
         if ($stmt) {
             $stmt->bind_param("s", $email);
@@ -106,10 +121,34 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                     if ((int)($user["is_active"] ?? 1) === 0) {
                         $error = "Your account has been deactivated. Please contact PUCIT administration.";
                     } elseif ((int)($user["is_verified"] ?? 1) === 0) {
-                        $_SESSION['verify_email'] = $user['email'];
-                        $_SESSION['verify_role']  = $user['role'] ?? 'teacher';
-                        if (!empty($user['verification_code'])) {
-                            $_SESSION['dev_otp'] = $user['verification_code'];
+                        $otp_code = $user['verification_code'] ?? '';
+                        $is_expired = !empty($user['verification_expires_at']) && strtotime($user['verification_expires_at']) < time();
+                        $email_sent = null;
+
+                        if (empty($otp_code) || $is_expired) {
+                            $otp_code = (string)random_int(100000, 999999);
+                            $expires_at = date('Y-m-d H:i:s', time() + 900);
+                            $otp_upd = $conn->prepare("UPDATE USERS SET verification_code = ?, verification_expires_at = ? WHERE id = ?");
+                            if ($otp_upd) {
+                                $otp_upd->bind_param("ssi", $otp_code, $expires_at, $user['id']);
+                                $otp_upd->execute();
+                                $otp_upd->close();
+                            }
+                            $role_label = (($user['role'] ?? 'student') === 'teacher') ? 'Teacher / Faculty' : 'Student';
+                            $otp_sub = "PUCIT Portal - Verify Your {$role_label} Account (OTP)";
+                            $otp_msg = "Dear {$user['name']},\n\n"
+                                     . "Your 6-digit verification code for the PUCIT Complaint Portal is:\n\n"
+                                     . "    {$otp_code}\n\n"
+                                     . "This code will expire in 15 minutes.\n\n"
+                                     . "Regards,\nPUCIT Administration";
+                            $email_sent = send_system_email($user['email'], $otp_sub, $otp_msg);
+                        }
+
+                        $_SESSION['verify_email']   = $user['email'];
+                        $_SESSION['verify_role']    = $user['role'] ?? 'student';
+                        $_SESSION['dev_otp']        = $otp_code;
+                        if ($email_sent !== null) {
+                            $_SESSION['otp_email_sent'] = $email_sent;
                         }
                         header("Location: verify.php");
                         exit();
@@ -209,6 +248,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
         <!-- Login Form -->
         <form method="POST" action="login.php">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'] ?? '') ?>">
             <!-- Email -->
             <div class="form-group">
                 <label class="form-label" for="email">Official PUCIT Email (Student or Faculty)</label>
@@ -288,19 +328,25 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 <div class="detail-modal" id="forgot-modal">
     <div class="detail-card" style="max-width: 480px;">
         <button class="btn-close-modal" onclick="closeForgotModal()">&times;</button>
-        <h3>🔐 Password Reset Assistance</h3>
+        <h3>🔐 Password Reset Options</h3>
         <p style="font-size: 14px; color: var(--text-secondary); margin-bottom: 16px;">
-            To safeguard student privacy and academic integrity, automated password resets are handled through the official university IT Helpdesk.
+            Reset your password instantly using a 6-digit OTP sent to your official university email, or notify PUCIT IT Support for manual help.
         </p>
 
-        <form method="POST" action="login.php" style="margin-bottom: 16px;">
+        <div style="margin-bottom: 16px;">
+            <a href="reset_password.php" class="btn btn-primary btn-block btn-sm" style="text-decoration:none;">
+                ⚡ Instant Reset via 6-Digit Email OTP
+            </a>
+        </div>
+
+        <form method="POST" action="login.php" style="margin-bottom: 16px; padding-top: 14px; border-top: 1px solid var(--border);">
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'] ?? '') ?>">
             <div class="form-group" style="margin-bottom: 12px;">
-                <label class="form-label" for="reset_email">Enter Registered University Email</label>
+                <label class="form-label" for="reset_email">Or Request Manual IT Helpdesk Reset</label>
                 <input type="email" name="reset_email" id="reset_email" class="form-control" style="padding-left: 14px;" placeholder="e.g. bsef22m001@pucit.edu.pk" required>
             </div>
-            <button type="submit" name="request_password_reset" class="btn btn-primary btn-block btn-sm">
-                <span>Send Reset Request to Support</span>
+            <button type="submit" name="request_password_reset" class="btn btn-outline btn-block btn-sm">
+                <span>Send Manual Reset Request to IT Support</span>
             </button>
         </form>
 

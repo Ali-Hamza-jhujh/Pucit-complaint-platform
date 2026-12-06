@@ -8,10 +8,7 @@
  */
 require_once __DIR__ . '/../db.php';
 
-if (!is_logged_in() || ($_SESSION['user_role'] ?? '') !== 'admin') {
-    header('Location: ../login.php');
-    exit();
-}
+require_admin();
 
 $admin_id   = $_SESSION['user_id'];
 $admin_name = $_SESSION['user_name'] ?? 'Admin';
@@ -51,6 +48,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $conn && !$conn->connect_error) {
             }
         }
     }
+    // Manually verify user email (admin override)
+    elseif (isset($_POST['verify_user'])) {
+        $target_id = intval($_POST['user_id'] ?? 0);
+        if ($target_id > 0) {
+            $stmt = $conn->prepare("UPDATE USERS SET is_verified = 1, verification_code = NULL, verification_expires_at = NULL WHERE id = ?");
+            if ($stmt) {
+                $stmt->bind_param('i', $target_id);
+                if ($stmt->execute()) {
+                    $_SESSION['flash_users_msg'] = "User #{$target_id} email has been marked as verified.";
+                } else {
+                    $_SESSION['flash_users_error'] = "Failed to verify user: " . htmlspecialchars($conn->error);
+                }
+                $stmt->close();
+            }
+        }
+    }
     // Reset user password
     elseif (isset($_POST['reset_user_password'])) {
         $target_id  = intval($_POST['user_id'] ?? 0);
@@ -80,6 +93,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $conn && !$conn->connect_error) {
                 $stmt->bind_param('si', $hashed, $target_id);
                 if ($stmt->execute()) {
                     // Dispatch temporary password email directly and exclusively to the target user
+                    $email_sent = false;
                     if (!empty($target_email)) {
                         $reset_sub = "PUCIT Portal - Your Temporary Password & Security Instructions";
                         $reset_msg = "Dear {$target_name},\n\n"
@@ -90,16 +104,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $conn && !$conn->connect_error) {
                                    . "⚠️ MANDATORY SECURITY INSTRUCTION:\n"
                                    . "Please change this temporary password immediately after logging in!\n\n"
                                    . "Step-by-step instructions to update your password:\n"
-                                   . "1. Go to the login page: http://dev.local/login.php\n"
+                                   . "1. Go to the login page: " . app_url('login.php') . "\n"
                                    . "2. Sign in using your official email ({$target_email}) and the temporary password above.\n"
                                    . "3. Click on 'Profile' in the top navigation bar.\n"
                                    . "4. In the 'Change Password' section, enter this temporary password as your current password, and choose your new personal permanent password.\n\n"
                                    . "If you did not request this password reset or suspect unauthorized activity, please contact PUCIT IT Support at " . SUPPORT_EMAIL . ".\n\n"
                                    . "Regards,\nPUCIT Administration\nPunjab University College of Information Technology";
-                        send_system_email($target_email, $reset_sub, $reset_msg);
+                        $email_sent = send_system_email($target_email, $reset_sub, $reset_msg);
                     }
 
-                    $_SESSION['flash_users_msg'] = "Password reset successfully for {$target_name}. An official email with the temporary password has been dispatched to: {$target_email} (Assigned: {$temp_pass})";
+                    if ($email_sent) {
+                        $_SESSION['flash_users_msg'] = "Password reset successfully for {$target_name}. An official email with the temporary password has been dispatched to: {$target_email} (Assigned: {$temp_pass})";
+                    } else {
+                        $_SESSION['flash_users_msg'] = "Password reset successfully for {$target_name} (Assigned: {$temp_pass}). Email logged locally (SMTP unavailable) for: {$target_email}";
+                    }
                 } else {
                     $_SESSION['flash_users_error'] = "Failed to reset password: " . htmlspecialchars($conn->error);
                 }
@@ -160,6 +178,8 @@ if ($role_filter === 'student') {
     $where[] = "role = 'teacher'";
 } elseif ($role_filter === 'admin') {
     $where[] = "role = 'admin'";
+} elseif ($role_filter === 'unverified') {
+    $where[] = "is_verified = 0";
 } elseif ($role_filter === 'reset_requested') {
     $where[] = "password_reset_requested = 1";
 }
@@ -176,7 +196,7 @@ $where_clause = count($where) > 0 ? "WHERE " . implode(" AND ", $where) : "";
 
 $users = [];
 if ($conn && !$conn->connect_error) {
-    $sql = "SELECT id, name, email, role, is_active, password_reset_requested, reset_requested_at, created_at FROM USERS {$where_clause} ORDER BY password_reset_requested DESC, id DESC LIMIT 100";
+    $sql = "SELECT id, name, email, role, is_active, is_verified, password_reset_requested, reset_requested_at, created_at FROM USERS {$where_clause} ORDER BY password_reset_requested DESC, id DESC LIMIT 100";
     $stmt = $conn->prepare($sql);
     if ($stmt) {
         if (!empty($bind_params)) {
@@ -220,8 +240,10 @@ if ($conn && !$conn->connect_error) {
                     <a href="index.php">Complaints</a>
                     <a href="categories.php">Categories</a>
                     <a href="users.php" class="active">Users</a>
+                    <a href="notices.php">Notices</a>
                     <a href="logs.php">Audit Logs</a>
                 </div>
+                <?= render_notification_bell($admin_id, '../') ?>
                 <a href="../home.php" class="btn btn-nav" title="Switch to Student / Faculty Portal">
                     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
@@ -291,6 +313,7 @@ if ($conn && !$conn->connect_error) {
                 <option value="student" <?= $role_filter === 'student' ? 'selected' : '' ?>>Students</option>
                 <option value="teacher" <?= $role_filter === 'teacher' ? 'selected' : '' ?>>Teachers</option>
                 <option value="admin"   <?= $role_filter === 'admin'   ? 'selected' : '' ?>>Admins</option>
+                <option value="unverified" <?= $role_filter === 'unverified' ? 'selected' : '' ?>>Pending OTP Verification</option>
                 <option value="reset_requested" <?= $role_filter === 'reset_requested' ? 'selected' : '' ?>>⚡ Password Requested <?= $user_stats['resets_pending'] > 0 ? "({$user_stats['resets_pending']})" : "" ?></option>
             </select>
             <input type="text" name="q" placeholder="Search by name or email..." value="<?= htmlspecialchars($search) ?>">
@@ -349,17 +372,23 @@ if ($conn && !$conn->connect_error) {
                                             <?php endif; ?>
                                         </td>
                                         <td>
-                                            <?php if ($u['is_active']): ?>
-                                                <span class="badge badge-active">Active</span>
-                                            <?php else: ?>
-                                                <span class="badge badge-inactive">Suspended</span>
-                                            <?php endif; ?>
+                                            <div style="display:flex; flex-direction:column; gap:4px; align-items:flex-start;">
+                                                <?php if ($u['is_active']): ?>
+                                                    <span class="badge badge-active">Active</span>
+                                                <?php else: ?>
+                                                    <span class="badge badge-inactive">Suspended</span>
+                                                <?php endif; ?>
+                                                <?php if ((int)($u['is_verified'] ?? 1) === 0): ?>
+                                                    <span class="badge badge-pending" style="font-size:10px;">Unverified OTP</span>
+                                                <?php endif; ?>
+                                            </div>
                                         </td>
                                         <td><small style="color: var(--text-muted);"><?= date('M d, Y', strtotime($u['created_at'])) ?></small></td>
                                         <td>
                                             <?php if ($u['id'] !== $admin_id): ?>
-                                                <div style="display: flex; gap: 6px; align-items: center;">
-                                                    <form method="POST" action="users.php" style="margin: 0;">
+                                                <?php $form_action = 'users.php' . (!empty($_SERVER['QUERY_STRING']) ? '?' . htmlspecialchars($_SERVER['QUERY_STRING']) : ''); ?>
+                                                <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+                                                    <form method="POST" action="<?= $form_action ?>" style="margin: 0;">
                                                         <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'] ?? '') ?>">
                                                         <input type="hidden" name="user_id" value="<?= $u['id'] ?>">
                                                         <input type="hidden" name="change_user_role" value="1">
@@ -369,19 +398,32 @@ if ($conn && !$conn->connect_error) {
                                                             <option value="admin"   <?= $u['role'] === 'admin'   ? 'selected' : '' ?>>Admin</option>
                                                         </select>
                                                     </form>
-                                                    <form method="POST" action="users.php" style="margin: 0;">
+                                                    <?php if ((int)($u['is_verified'] ?? 1) === 0): ?>
+                                                    <form method="POST" action="<?= $form_action ?>" style="margin: 0;">
+                                                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'] ?? '') ?>">
+                                                        <input type="hidden" name="user_id" value="<?= $u['id'] ?>">
+                                                        <button type="submit" name="verify_user" class="btn btn-outline btn-sm" style="color: var(--success); border-color: var(--success);">
+                                                            Verify
+                                                        </button>
+                                                    </form>
+                                                    <?php endif; ?>
+                                                    <form method="POST" action="<?= $form_action ?>" style="margin: 0;">
                                                         <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'] ?? '') ?>">
                                                         <input type="hidden" name="user_id" value="<?= $u['id'] ?>">
                                                         <button type="submit" name="toggle_status" class="btn btn-outline btn-sm">
                                                             <?= $u['is_active'] ? 'Suspend' : 'Activate' ?>
                                                         </button>
                                                     </form>
+                                                    <?php
+                                                        $js_name  = htmlspecialchars(json_encode($u['name']), ENT_QUOTES);
+                                                        $js_email = htmlspecialchars(json_encode($u['email']), ENT_QUOTES);
+                                                    ?>
                                                     <?php if (!empty($u['password_reset_requested'])): ?>
-                                                        <button type="button" class="btn btn-sm" style="background: #dc2626; color: #fff; font-weight: 700; border: 1px solid #b91c1c; box-shadow: 0 0 6px rgba(220,38,38,0.35); white-space: nowrap;" onclick="openResetModal(<?= $u['id'] ?>, '<?= htmlspecialchars(addslashes($u['name']), ENT_QUOTES) ?>', '<?= htmlspecialchars(addslashes($u['email']), ENT_QUOTES) ?>')">
+                                                        <button type="button" class="btn btn-sm" style="background: #dc2626; color: #fff; font-weight: 700; border: 1px solid #b91c1c; box-shadow: 0 0 6px rgba(220,38,38,0.35); white-space: nowrap;" onclick="openResetModal(<?= $u['id'] ?>, <?= $js_name ?>, <?= $js_email ?>)">
                                                             ⚡ Reset Password
                                                         </button>
                                                     <?php else: ?>
-                                                        <button type="button" class="btn btn-outline btn-sm" style="white-space: nowrap;" onclick="openResetModal(<?= $u['id'] ?>, '<?= htmlspecialchars(addslashes($u['name']), ENT_QUOTES) ?>', '<?= htmlspecialchars(addslashes($u['email']), ENT_QUOTES) ?>')">
+                                                        <button type="button" class="btn btn-outline btn-sm" style="white-space: nowrap;" onclick="openResetModal(<?= $u['id'] ?>, <?= $js_name ?>, <?= $js_email ?>)">
                                                             Reset Password
                                                         </button>
                                                     <?php endif; ?>

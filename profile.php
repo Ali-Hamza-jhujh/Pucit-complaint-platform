@@ -31,7 +31,7 @@ if (!empty($_SESSION['flash_profile_error'])) {
 // Fetch current user details from DB
 $user_data = null;
 if ($conn && !$conn->connect_error) {
-    $stmt = $conn->prepare("SELECT id, name, email, role, created_at FROM USERS WHERE id = ? LIMIT 1");
+    $stmt = $conn->prepare("SELECT id, name, email, role, is_verified, created_at FROM USERS WHERE id = ? LIMIT 1");
     if ($stmt) {
         $stmt->bind_param("i", $user_id);
         $stmt->execute();
@@ -116,7 +116,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>My Profile — PUCIT Complaint Portal</title>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%230e2a47'><path d='M12 3L1 9L12 15L21 10.09V17H23V9M5 13.18V17.18C5 19.94 8.13 22 12 22C15.87 22 19 19.94 19 17.18V13.18L12 17L5 13.18Z'/></svg>">
-    <link rel="stylesheet" href="style.css?v=<?= time() ?>">
+    <link rel="stylesheet" href="style.css?v=<?= filemtime(__DIR__ . '/style.css') ?>">
 </head>
 <body>
 
@@ -136,6 +136,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
             </a>
 
             <div class="nav-actions">
+                <?= render_notification_bell($user_id, '') ?>
                 <a href="<?= $dashboard_url ?>" class="btn btn-nav" title="Return to Dashboard">
                     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
@@ -192,13 +193,18 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
                     <div class="form-group">
                         <label class="form-label" for="email">Official University Email (Unchangeable)</label>
-                        <input type="email" id="email" class="form-control" style="padding-left: 14px; background: var(--surface-muted); color: var(--text-muted); cursor: not-allowed;" value="<?= htmlspecialchars($user_data['email'] ?? $user_email) ?>" readonly>
+                        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                            <input type="email" id="email" class="form-control" style="padding-left: 14px; background: var(--surface-muted); color: var(--text-secondary); cursor: not-allowed; flex:1;" value="<?= htmlspecialchars($user_data['email'] ?? $user_email) ?>" readonly>
+                            <?php if ((int)($user_data['is_verified'] ?? 1) === 1): ?>
+                                <span class="badge badge-active">✓ Verified</span>
+                            <?php endif; ?>
+                        </div>
                         <small style="color: var(--text-muted); font-size: 12px;">Official email is permanently bound to your university registration and cannot be modified.</small>
                     </div>
 
                     <div class="form-group">
                         <label class="form-label">Account Role</label>
-                        <div style="font-size: 14px; font-weight: 600; padding: 4px 0; color: var(--navy);">
+                        <div style="font-size: 14px; font-weight: 600; padding: 4px 0; color: var(--primary);">
                             <?= ucfirst(htmlspecialchars($user_role)) ?>
                         </div>
                     </div>
@@ -238,17 +244,32 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
                     <div class="form-group">
                         <label class="form-label" for="current_password">Current Password</label>
-                        <input type="password" name="current_password" id="current_password" class="form-control" style="padding-left: 14px;" placeholder="Enter current password" required>
+                        <div class="input-container">
+                            <input type="password" name="current_password" id="current_password" class="form-control" style="padding-left: 14px;" placeholder="Enter current password" required>
+                            <button type="button" class="toggle-password" onclick="togglePassVisibility('current_password', this)" title="Show/Hide Password">
+                                <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /><path stroke-linecap="round" stroke-linejoin="round" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" /></svg>
+                            </button>
+                        </div>
                     </div>
 
                     <div class="form-group">
                         <label class="form-label" for="new_password">New Password</label>
-                        <input type="password" name="new_password" id="new_password" class="form-control" style="padding-left: 14px;" placeholder="Minimum 6 characters" required>
+                        <div class="input-container">
+                            <input type="password" name="new_password" id="new_password" class="form-control" style="padding-left: 14px;" placeholder="Minimum 6 characters" required>
+                            <button type="button" class="toggle-password" onclick="togglePassVisibility('new_password', this)" title="Show/Hide Password">
+                                <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /><path stroke-linecap="round" stroke-linejoin="round" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" /></svg>
+                            </button>
+                        </div>
                     </div>
 
                     <div class="form-group">
                         <label class="form-label" for="confirm_password">Confirm New Password</label>
-                        <input type="password" name="confirm_password" id="confirm_password" class="form-control" style="padding-left: 14px;" placeholder="Re-enter new password" required>
+                        <div class="input-container">
+                            <input type="password" name="confirm_password" id="confirm_password" class="form-control" style="padding-left: 14px;" placeholder="Re-enter new password" required>
+                            <button type="button" class="toggle-password" onclick="togglePassVisibility('confirm_password', this)" title="Show/Hide Password">
+                                <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /><path stroke-linecap="round" stroke-linejoin="round" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" /></svg>
+                            </button>
+                        </div>
                     </div>
 
                     <button type="submit" name="update_password" class="btn btn-primary btn-sm">
@@ -262,6 +283,19 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
             &copy; <?= date("Y") ?> PUCIT (Punjab University College of Information Technology) — Student Grievance Redressal System.
         </div>
     </div>
+
+<script>
+function togglePassVisibility(inputId, btn) {
+    const input = document.getElementById(inputId);
+    if (input.type === "password") {
+        input.type = "text";
+        btn.style.color = "var(--secondary)";
+    } else {
+        input.type = "password";
+        btn.style.color = "var(--text-muted)";
+    }
+}
+</script>
 
 </body>
 </html>
