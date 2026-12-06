@@ -249,7 +249,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                             }
                         }
 
-                        // Sync primary image_path to first remaining image
+                        // Sync primary image_path to first remaining image (preserve legacy image_path if none in complaint_images)
                         $first_img = null;
                         $fq = $conn->prepare("SELECT file_path FROM complaint_images WHERE complaint_id = ? ORDER BY id ASC LIMIT 1");
                         if ($fq) {
@@ -258,6 +258,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
                             $fq->bind_result($first_img);
                             $fq->fetch();
                             $fq->close();
+                        }
+                        if ($first_img === null && !empty($existing['image_path']) && empty($remove_ids) && (int)$existing_img_count === 0) {
+                            $first_img = $existing['image_path'];
                         }
 
                         // Lookup category_id and default department
@@ -863,6 +866,13 @@ if ($conn && !$conn->connect_error) {
                 <span>Campus Grievances &amp; Resolutions</span>
             </a>
         </div>
+
+        <?php if (!empty($complaint_msg)): ?>
+            <div class="alert alert-success"><span><?= htmlspecialchars($complaint_msg) ?></span></div>
+        <?php endif; ?>
+        <?php if (!empty($complaint_error)): ?>
+            <div class="alert alert-danger"><span><?= htmlspecialchars($complaint_error) ?></span></div>
+        <?php endif; ?>
 
         <!-- Main Content Area -->
         <div class="dashboard-grid">
@@ -1522,6 +1532,7 @@ if ($conn && !$conn->connect_error) {
                 <form method="POST" action="home.php" style="margin-top: 14px; display: flex; justify-content: flex-end;" onsubmit="return confirm('Withdraw complaint #<?= $c['id'] ?>? This cannot be undone.');">
                     <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'] ?? '') ?>">
                     <input type="hidden" name="complaint_id" value="<?= $c['id'] ?>">
+                    <input type="hidden" name="ret_view" value="<?= htmlspecialchars($view_scope) ?>">
                     <button type="submit" name="withdraw_complaint" class="btn btn-outline btn-sm" style="color: var(--danger); border-color: var(--danger);">
                         Withdraw Pending Complaint
                     </button>
